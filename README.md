@@ -104,7 +104,7 @@ The live Sprite runs Gemma 3 4B through Ollama. The web service starts after Oll
 - **The agent is a rules engine with a language model beside it.** The model writes explanations. It does not reason about coverage, by design. See the thesis table above.
 - **Explanation availability.** The app stores generated explanations in SQLite. A new label needs a response from Ollama. If generation times out or the reply fails validation, the app still shows the coverage verdict and its CPSC evidence.
 - **Sleeping Sprite.** A Sprite scales to zero when idle. The first request after a sleep took about 7 seconds in one measurement. A GitHub Actions cron wakes it hourly, and its own loop runs while it is awake. The official feed is fetched about once a day, so a notice can be picked up up to roughly a day after CPSC publishes it.
-- **Device alerts** need browser permission and a Web Push-capable browser. On iOS or iPadOS, open the site from the Home Screen. Automated browser tests could not register for push in a headless profile, so confirm the example notification on your own device.
+- **Device alerts** need browser permission and a Web Push-capable browser. On iOS or iPadOS, open the site from the Home Screen. On November 28, 2026, Chrome on Windows received the historical example for serial `A2210` from the live Sprite. Chrome listed “Historical example: recall coverage changed” in its active notifications, and the replay confirmed “Example shown on this device.”
 - The first successful scan establishes the baseline. New notice formats can require manual review.
 
 ## Disclosures
