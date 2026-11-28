@@ -35,7 +35,7 @@ flowchart LR
     B --> E[SQLite labels, prior notices, alert queue, stored explanations]
     E -->|Confirmed new match and device opt-in| F[Encrypted Web Push]
     F --> G[Owner device]
-    B -.->|Explains a verdict, never decides it| L[LLM endpoint]
+    B -.->|Explains a verdict, never decides it| L[Ollama on the same Sprite]
 ```
 
 ## What's used, and what's deliberately not
@@ -45,7 +45,7 @@ flowchart LR
 | Fly.io Sprites | Yes | Hosts the app and keeps saved labels, the last feed snapshot, the delivery queue, and stored explanations across releases. [Deploy script](scripts/deploy.py) |
 | Sprites Custom API connector | Yes | Imports the official notice identities during deploy and fetches the live CPSC feed for subsequent scans. [Live health](https://reacalcul-b623b.sprites.app/healthz) · [Feed import and watch](app.py) |
 | Web Push | Yes | Delivers the labeled example and real alerts through one encrypted transport. [Sender](watch_push.py) · [Browser worker](sw.js) · decryption test in [tests/test_push.py](tests/test_push.py) |
-| LLM (any OpenAI-compatible endpoint) | Yes, explanation only | [llm.py](llm.py). Keyless by default; see the table below. It never touches matching, state, or alerts. |
+| Ollama on the Sprite | Yes, explanations only | The app calls Gemma 3 4B over loopback. The rule engine decides coverage and triggers alerts. [LLM client](llm.py) |
 | Scheduling on the Sprite | Yes, while the Sprite is awake | An in-process hourly loop in [app.py](app.py) (`run_scheduler`). A GitHub Actions cron still wakes a sleeping Sprite. |
 | Slack or GitHub connector | No | Alerts go to the owner's device through Web Push, which needs no account linking. A chat connector would add a delivery channel, not a capability this watch lacks. |
 | Other recall families | No | The notice parser is written for the Curtis International serial-range format. Guessing at other formats could produce a wrong "not covered" answer, so unsupported notices go to manual review instead. |
@@ -75,8 +75,8 @@ Each row is a test in [tests/test_thesis.py](tests/test_thesis.py) and [tests/te
 | Live replay API round trip (6 calls, one run from one machine) | 0.59 s median, 0.96 s max | `python3 scripts/verify_demo.py` |
 | Live replay reproduces both outcomes, the exact CPSC quote, and the sample refund link | 3/3 calls per serial | `python3 scripts/verify_demo.py` |
 | Live CPSC feed check (local server, direct to CPSC, one run) | 0.85 s | save a label, then select **Check CPSC now** |
-| Explanation, first generation on the keyless public endpoint | 4.1 s (one run); up to 47 s when the provider's one-reply-per-45-seconds limit applies | select **Explain in plain English** on a fresh database |
-| Explanation, stored | about 9 ms | select it again |
+| Explanation generation on the Sprite (one run per serial) | 11.0 s for `A2210`, 8.9 s for `A2401` | Call `llm.explain` with the January notice, its rule-engine verdict, and the deployed Ollama model. The public demo serves the stored results. |
+| Stored demo explanations on the live Sprite | Both serials return `reacalcul-gemma3:4b` | Select **Explain in plain English** for each serial in the [live replay](https://reacalcul-b623b.sprites.app/?alert=example). |
 | Automated tests | 30 | `python3 -m unittest discover -s tests -v` |
 
 The tests cover saved-label matching, duplicate suppression, delivery retry, ambiguous prior scope, decryption of the Web Push payload, the LLM grounding guard, stored explanations, rate-limit handling, and the scheduler loop. Device notification delivery has its own browser and push-provider latency, which these numbers do not include.
@@ -85,12 +85,13 @@ The tests cover saved-label matching, duplicate suppression, delivery retry, amb
 
 **The rule engine decides; the model only explains.** Coverage is a deterministic range check against the official notice text. The **Explain in plain English** button asks an LLM to restate that verdict for a consumer. The reply is shown only if every model or serial it mentions appears in the official notice or on your label, it contains no links, and it does not contradict the verdict. Otherwise the app shows an error and the rule engine's own wording stands. Explanations are stored in SQLite, so each is generated once and survives Sprite restarts; the two demo explanations are generated at startup.
 
-Any OpenAI-compatible endpoint works, so no paid key is required:
+The live Sprite runs Gemma 3 4B through Ollama. The web service starts after Ollama and calls it over loopback. Both services run on the same Sprite, so explanations need no external model API key.
 
 | Provider | Settings |
 |---|---|
-| Pollinations (default, keyless) | nothing to set. The anonymous tier allows about one reply per 45 seconds per IP, which is why results are stored |
-| Local Ollama | `REACALCUL_LLM_URL=http://localhost:11434/v1` and `REACALCUL_LLM_MODEL=<a pulled model>` |
+| Ollama on the live Sprite | `REACALCUL_LLM_URL=http://127.0.0.1:11434/v1` and `REACALCUL_LLM_MODEL=reacalcul-gemma3:4b` |
+| Pollinations (code default) | With no model settings, the app uses the keyless Pollinations endpoint. |
+| Ollama on your own machine | `REACALCUL_LLM_URL=http://localhost:11434/v1` and `REACALCUL_LLM_MODEL=<a pulled model>` |
 | Ollama cloud | `REACALCUL_LLM_URL=https://ollama.com/v1`, `REACALCUL_LLM_MODEL=gpt-oss:20b`, `REACALCUL_LLM_KEY=<free account key>` |
 | Off | `REACALCUL_LLM=off` |
 
@@ -99,7 +100,7 @@ Any OpenAI-compatible endpoint works, so no paid key is required:
 - **No real expansion has fired a live alert yet.** The alert you can trigger is a labeled replay of the real January 2026 notice. The delivery path is the live one, and it is covered by tests, but no real future notice has exercised it.
 - **One recall family.** The live watch covers the U.S. Curtis International Frigidaire minifridge series and stores one model and serial per browser. Notices in other formats go to manual review. The historical sample labels are illustrative. The CPSC notices and January unit count are real.
 - **The agent is a rules engine with a language model beside it.** The model writes explanations. It does not reason about coverage, by design. See the thesis table above.
-- **Free-tier model limits.** The default keyless endpoint allows about one reply per 45 seconds per IP and can change or disappear. Stored explanations and the startup warm-up hide this for the demo serials. For other labels the first explanation can take up to a minute, or fail with a message while the verdict stays correct. Reachability of the default endpoint from the Sprite had not been confirmed when this was written; point `REACALCUL_LLM_URL` elsewhere if it is blocked.
+- **Explanation availability.** The app stores generated explanations in SQLite. A new label needs a response from Ollama. If generation times out or the reply fails validation, the app still shows the coverage verdict and its CPSC evidence.
 - **Sleeping Sprite.** A Sprite scales to zero when idle. The first request after a sleep took about 7 seconds in one measurement. A GitHub Actions cron wakes it hourly, and its own loop runs while it is awake. The official feed is fetched about once a day, so a notice can be picked up up to roughly a day after CPSC publishes it.
 - **Device alerts** need browser permission and a Web Push-capable browser. On iOS or iPadOS, open the site from the Home Screen. Automated browser tests could not register for push in a headless profile, so confirm the example notification on your own device.
 - The first successful scan establishes the baseline. New notice formats can require manual review.
