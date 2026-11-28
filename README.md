@@ -2,7 +2,7 @@
 
 **A recall can change after you check it. Reacalcul remembers your fridge’s exact serial and alerts you if a later CPSC notice adds it.**
 
-> **A rule engine decides whether your serial is covered. A language model may only explain that decision, and its text is discarded if it contradicts the official notice.** Enforced in [`tests/test_thesis.py`](tests/test_thesis.py).
+> **A rule engine decides whether your serial is covered. A language model may only explain that decision, and the app checks its wording for known contradictions. Other errors can pass.** [Validation tests](tests/test_thesis.py)
 
 [![Deploy to Fly Sprites](https://github.com/Agozie180/reacalcul/actions/workflows/deploy.yml/badge.svg?branch=main)](https://github.com/Agozie180/reacalcul/actions/workflows/deploy.yml) [![MIT License](https://img.shields.io/badge/license-MIT-286247)](LICENSE)
 
@@ -60,10 +60,10 @@ flowchart LR
 
 ## The thesis, enforced (not asserted)
 
-| The system decides | The system is structurally prevented from deciding |
+| The system decides | How the app handles the model |
 |---|---|
-| Coverage: a range check on the official notice text (`matching` in [app.py](app.py)). | The model cannot change a verdict. A reply that says "not covered" for a covered serial, or "covered" for an outside one, is rejected and never stored. |
-| Which serials and ranges exist: the notice text. | The model cannot cite a serial, model number, or range that is not in the notice or on your label. An invented `A2999` is rejected. |
+| Coverage: a range check on the official notice text (`matching` in [app.py](app.py)). | The model cannot change a verdict. For a covered serial, the validator rejects “is not covered” but can miss “falls outside the recall.” |
+| Which serials and ranges exist: the notice text. | The validator checks codes it recognizes against the notice and the saved label. For example, it rejects an invented `A2999`. Other number formats can pass. |
 | Whether an alert fires: the feed diff and your opt-in. | Saving a label, the replay, and the example alert never call the model: a test makes the model raise if it is consulted. The delivery queue in [watch_push.py](watch_push.py) does not import the model module. |
 
 Each row is a test in [tests/test_thesis.py](tests/test_thesis.py) and [tests/test_llm.py](tests/test_llm.py) that would fail if the model could influence a decision.
@@ -83,7 +83,9 @@ The tests cover saved-label matching, duplicate suppression, delivery retry, amb
 
 ## Plain-English explanations (LLM)
 
-**The rule engine decides; the model only explains.** Coverage is a deterministic range check against the official notice text. The **Explain in plain English** button asks an LLM to restate that verdict for a consumer. The reply is shown only if every model or serial it mentions appears in the official notice or on your label, it contains no links, and it does not contradict the verdict. Otherwise the app shows an error and the rule engine's own wording stands. Explanations are stored in SQLite, so each is generated once and survives Sprite restarts; the two demo explanations are generated at startup.
+**The rule engine decides; the model only explains.** Coverage is a deterministic range check against the official notice text. The **Explain in plain English** button asks an LLM to restate that verdict for a consumer. The validator rejects HTTP links, unfamiliar codes in the formats it recognizes, and certain phrases that conflict with the verdict. It can miss a contradiction expressed in different words. If it rejects a reply, the app shows an error alongside the rule engine’s verdict.
+
+SQLite keeps explanations across Sprite restarts. At startup, the app looks up the two demo explanations and tries to generate any that are missing. It keeps those entries. When it saves a new explanation, it removes other entries older than 90 days. A later request can generate them again.
 
 The live Sprite runs Gemma 3 4B through Ollama. The web service starts after Ollama and calls it over loopback. Both services run on the same Sprite, so explanations need no external model API key.
 
@@ -122,6 +124,63 @@ python3 app.py
 ```
 
 Open `http://localhost:8080`. The [deployment workflow](.github/workflows/deploy.yml) packages the tested dependencies for the Sprite, initializes the database, and checks the public revision. It can restore the previous release if verification fails. An independent deployment uses `SPRITES_TOKEN` and `WATCH_REFRESH_KEY` as Actions secrets and `CPSC_CONNECTOR_URL` for the Sprites Custom API gateway.
+
+## Set up Ollama on a fresh Sprite
+
+The deployment workflow creates the `web` service. To reproduce the hosted explanations, install Ollama on the same Sprite and make the `ollama` command available on its `PATH`. The live deployment uses Ollama 0.40.19. [Linux installation](https://docs.ollama.com/linux) · [Ollama 0.40.19](https://github.com/ollama/ollama/releases/tag/v0.40.19)
+
+1. In the Sprite shell, register Ollama as a service on loopback and pull the base model.
+
+   ```sh
+   sprite-env services create ollama --cmd "$(command -v ollama)" --args serve \
+     --env OLLAMA_HOST=127.0.0.1:11434,OLLAMA_CONTEXT_LENGTH=2048 --dir /home/sprite
+   ollama pull gemma3:4b
+   ```
+
+2. Save the following as `Modelfile` on the Sprite. It contains the chat template and generation settings used by the live model.
+
+   ```text
+   FROM gemma3:4b
+   PARAMETER seed 42
+   PARAMETER num_predict 100
+   TEMPLATE """{{- range $i, $_ := .Messages }}
+   {{- $last := eq (len (slice $.Messages $i)) 1 }}
+   {{- if or (eq .Role "user") (eq .Role "system") }}<start_of_turn>user
+   {{ .Content }}{{ if and $last (eq .Role "user") }}
+   Reply in the second person. Use the final verdict, its reason and the rule that decided it to write one sentence about this fridge. If there is a serial range, copy that range from the rule. For example, "Your model X is covered because its serial number Y falls within the listed range L to H." Use the opposite wording for an outside-range verdict. Omit advice, remedies and general recall history.{{ end }}<end_of_turn>
+   {{ if $last }}<start_of_turn>model
+   {{ end }}
+   {{- else if eq .Role "assistant" }}<start_of_turn>model
+   {{ .Content }}{{ if not $last }}<end_of_turn>
+   {{ end }}
+   {{- end }}
+   {{- end }}"""
+   ```
+
+   Run `ollama create reacalcul-gemma3:4b -f Modelfile` and confirm the name with `ollama list`.
+
+3. After the first app deployment succeeds, replace its default `web` service definition on the new Sprite. These settings keep the app’s entrypoint, database, and public port, and start Ollama before the app.
+
+   ```sh
+   sprite-env services delete web
+   sprite-env services create web --cmd python3 \
+     --args /home/sprite/reacalcul/app.py,serve --dir /home/sprite/reacalcul \
+     --http-port 8080 --needs ollama \
+     --env REACALCUL_DB=/home/sprite/reacalcul-data/reacalcul.sqlite,REACALCUL_LLM_URL=http://127.0.0.1:11434/v1,REACALCUL_LLM_MODEL=reacalcul-gemma3:4b
+   ```
+
+4. In the public replay, select **Explain in plain English** for each serial. Both replies should show `reacalcul-gemma3:4b`. If either shows an earlier provider, clear its cached demo entries on the new Sprite and repeat the check.
+
+   ```sh
+   python3 - <<'PY'
+   import sqlite3
+
+   with sqlite3.connect('/home/sprite/reacalcul-data/reacalcul.sqlite') as db:
+       for serial in ('A2210', 'A2401'):
+           db.execute('DELETE FROM explanations WHERE key LIKE ? AND model <> ?',
+                      (f'%|EFMIS121|{serial}|%', 'reacalcul-gemma3:4b'))
+   PY
+   ```
 
 ## License
 
