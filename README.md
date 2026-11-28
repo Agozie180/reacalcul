@@ -24,6 +24,10 @@ The January 2026 Frigidaire recall expansion added about **330,000 minifridges**
 2. Select **Send example to this device** and allow notifications. The historical sample goes through the same encrypted Web Push transport as a live alert. Open it to see the CPSC quote and refund link.
 3. To start a live watch, save your own label and select **Enable device alerts**. The browser keeps its subscription after the tab closes.
 
+![Reacalcul replay showing EFMIS121 serial A2210 inside the January recall range and A2401 outside it](docs/judge-local-replay.png)
+
+![In-app confirmation of the historical notification for EFMIS121 serial A2210, reading “Example shown on this device”](docs/live-notification-confirmation.png)
+
 ## How it works
 
 ```mermaid
@@ -99,11 +103,11 @@ The live Sprite runs Gemma 3 4B through Ollama. The web service starts after Oll
 
 ## Limitations, stated plainly
 
-- **No real expansion has fired a live alert yet.** The alert you can trigger is a labeled replay of the real January 2026 notice. The delivery path is the live one, and it is covered by tests, but no real future notice has exercised it.
-- **One recall family.** The live watch covers the U.S. Curtis International Frigidaire minifridge series and stores one model and serial per browser. Notices in other formats go to manual review. The historical sample labels are illustrative. The CPSC notices and January unit count are real.
+- **Alerts from new CPSC expansions.** The alert you can trigger is a labeled replay of the real January 2026 notice. Chrome on Windows received this example through the live delivery path. As of November 28, 2026, the deployed watch had no recorded delivery triggered by a new CPSC expansion.
+- **One recall family.** The live watch covers the U.S. Curtis International Frigidaire minifridge series and stores one model and serial per browser. For a relevant change whose serial range the app cannot determine, the watch links to the official notice for review. The historical sample labels are illustrative. The CPSC notices and January unit count are real.
 - **The agent is a rules engine with a language model beside it.** The model writes explanations. It does not reason about coverage, by design. See the thesis table above.
-- **Explanation availability.** The app stores generated explanations in SQLite. A new label needs a response from Ollama. If generation times out or the reply fails validation, the app still shows the coverage verdict and its CPSC evidence.
-- **Sleeping Sprite.** A Sprite scales to zero when idle. The first request after a sleep took about 7 seconds in one measurement. A GitHub Actions cron wakes it hourly, and its own loop runs while it is awake. The official feed is fetched about once a day, so a notice can be picked up up to roughly a day after CPSC publishes it.
+- **Explanation availability.** The app stores generated explanations in SQLite. A label without a cached explanation needs a response from Ollama. If generation times out or the reply fails validation, the app still shows the coverage verdict and its CPSC evidence.
+- **Sleeping Sprite.** A Sprite scales to zero when idle. The first request after a sleep took about 7 seconds in one measurement. GitHub Actions schedules an hourly wake, and the Sprite runs its own hourly check while awake. Scheduled checks reuse the last successful scan for 23 hours and 50 minutes. A delayed run or a failed fetch can push detection beyond a day. **Check CPSC now** can fetch sooner, once the last scan is at least 15 minutes old.
 - **Device alerts** need browser permission and a Web Push-capable browser. On iOS or iPadOS, open the site from the Home Screen. On November 28, 2026, Chrome on Windows received the historical example for serial `A2210` from the live Sprite. Chrome listed “Historical example: recall coverage changed” in its active notifications, and the replay confirmed “Example shown on this device.”
 - The first successful scan establishes the baseline. New notice formats can require manual review.
 
