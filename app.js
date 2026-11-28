@@ -120,6 +120,7 @@ function renderProof(data) {
     proof.append(actions);
   }
 
+  proof.append(renderExplain(data));
   if (data.alert_example) {
     proof.append(renderExample(data.alert_example));
   }
@@ -131,6 +132,29 @@ function renderProof(data) {
     }));
     proof.append(alternate);
   }
+}
+
+function renderExplain(data) {
+  const box = node("div", "", "explain");
+  const ask = node("button", "Explain in plain English", "quiet");
+  const out = node("p", "", "message");
+  out.setAttribute("role", "status");
+  ask.type = "button";
+  ask.addEventListener("click", async () => {
+    ask.disabled = true;
+    out.classList.remove("error");
+    out.textContent = "Reading the official notice…";
+    try {
+      const result = await api("/api/explain", data.preview ? { demo: true, serial: data.appliance.serial } : {});
+      out.replaceChildren(node("span", "AI explanation (" + result.model + "). The verdict above comes from the rule engine, not the model. ", "alert-caption"), node("span", result.explanation));
+    } catch (error) {
+      out.textContent = error.message;
+      out.classList.add("error");
+      ask.disabled = false;
+    }
+  });
+  box.append(ask, out);
+  return box;
 }
 
 function renderExample(alert) {

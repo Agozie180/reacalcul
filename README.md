@@ -2,6 +2,8 @@
 
 **A recall can change after you check it. Reacalcul remembers your fridge’s exact serial and alerts you if a later CPSC notice adds it.**
 
+> **A rule engine decides whether your serial is covered. A language model may only explain that decision, and its text is discarded if it contradicts the official notice.** Enforced in [`tests/test_thesis.py`](tests/test_thesis.py).
+
 [![Deploy to Fly Sprites](https://github.com/Agozie180/reacalcul/actions/workflows/deploy.yml/badge.svg?branch=main)](https://github.com/Agozie180/reacalcul/actions/workflows/deploy.yml) [![MIT License](https://img.shields.io/badge/license-MIT-286247)](LICENSE)
 
 | Open | What you can verify |
@@ -26,19 +28,27 @@ The January 2026 Frigidaire recall expansion added about **330,000 minifridges**
 
 ```mermaid
 flowchart LR
-    A[GitHub Actions] -->|Wakes the watch| B[Fly Sprite]
+    A[GitHub Actions hourly wake] --> B[Fly Sprite]
+    S[Sprite's own hourly loop] --> B
     B -->|Fetches notices| C[Sprites Custom API connector]
     C --> D[Official CPSC feed]
-    B --> E[SQLite labels, prior notices, and alert queue]
+    B --> E[SQLite labels, prior notices, alert queue, stored explanations]
     E -->|Confirmed new match and device opt-in| F[Encrypted Web Push]
     F --> G[Owner device]
+    B -.->|Explains a verdict, never decides it| L[LLM endpoint]
 ```
 
-| Integration | What it does and where to check |
-|---|---|
-| Fly.io Sprites | Hosts the app and keeps saved labels, the last feed snapshot, and the delivery queue across releases. [Deploy script](scripts/deploy.py) |
-| Sprites Custom API connector | Imports the official notice identities during deploy and fetches the live CPSC feed for subsequent scans. [Live health](https://reacalcul-b623b.sprites.app/healthz) · [Feed import and watch](app.py) |
-| Web Push | Delivers the labeled example and real alerts through the same encrypted transport. [Sender](watch_push.py) · [Browser worker](sw.js) |
+## What's used, and what's deliberately not
+
+| Surface | Used | Evidence, or the reason it is not |
+|---|---|---|
+| Fly.io Sprites | Yes | Hosts the app and keeps saved labels, the last feed snapshot, the delivery queue, and stored explanations across releases. [Deploy script](scripts/deploy.py) |
+| Sprites Custom API connector | Yes | Imports the official notice identities during deploy and fetches the live CPSC feed for subsequent scans. [Live health](https://reacalcul-b623b.sprites.app/healthz) · [Feed import and watch](app.py) |
+| Web Push | Yes | Delivers the labeled example and real alerts through one encrypted transport. [Sender](watch_push.py) · [Browser worker](sw.js) · decryption test in [tests/test_push.py](tests/test_push.py) |
+| LLM (any OpenAI-compatible endpoint) | Yes, explanation only | [llm.py](llm.py). Keyless by default; see the table below. It never touches matching, state, or alerts. |
+| Scheduling on the Sprite | Yes, while the Sprite is awake | An in-process hourly loop in [app.py](app.py) (`run_scheduler`). A GitHub Actions cron still wakes a sleeping Sprite. |
+| Slack or GitHub connector | No | Alerts go to the owner's device through Web Push, which needs no account linking. A chat connector would add a delivery channel, not a capability this watch lacks. |
+| Other recall families | No | The notice parser is written for the Curtis International serial-range format. Guessing at other formats could produce a wrong "not covered" answer, so unsupported notices go to manual review instead. |
 
 ## When an alert can fire
 
@@ -48,20 +58,55 @@ flowchart LR
 | A saved label receives alerts after device opt-in. A serial already covered by the previous feed receives no new alert. | [Queue logic](watch_push.py) · [Same-notice edit test](tests/test_push.py) |
 | When the previous scope is ambiguous, the watch links to the official notice for review. A later parsed range alone is insufficient to send a newly-covered alert. | [Ambiguous-scope regression test](tests/test_push.py) |
 
-## Reproduce the evidence
+## The thesis, enforced (not asserted)
 
-| Check | Evidence | Command |
+| The system decides | The system is structurally prevented from deciding |
+|---|---|
+| Coverage: a range check on the official notice text (`matching` in [app.py](app.py)). | The model cannot change a verdict. A reply that says "not covered" for a covered serial, or "covered" for an outside one, is rejected and never stored. |
+| Which serials and ranges exist: the notice text. | The model cannot cite a serial, model number, or range that is not in the notice or on your label. An invented `A2999` is rejected. |
+| Whether an alert fires: the feed diff and your opt-in. | Saving a label, the replay, and the example alert never call the model: a test makes the model raise if it is consulted. The delivery queue in [watch_push.py](watch_push.py) does not import the model module. |
+
+Each row is a test in [tests/test_thesis.py](tests/test_thesis.py) and [tests/test_llm.py](tests/test_llm.py) that would fail if the model could influence a decision.
+
+## Measured
+
+| Claim | Number | Reproduce with |
 |---|---|---|
-| Live replay and connector | 3/3 calls per serial reproduced the two outcomes, the exact CPSC quote, and the sample refund link. The replay left the watch empty. | `python3 scripts/verify_demo.py` |
-| Matching and delivery | Six automated tests cover saved-label matching, duplicate suppression, retry, ambiguous prior scope, and decryption of the Web Push payload. | `python3 -m unittest discover -s tests -v` |
+| Live replay API round trip (6 calls, one run from one machine) | 0.59 s median, 0.96 s max | `python3 scripts/verify_demo.py` |
+| Live replay reproduces both outcomes, the exact CPSC quote, and the sample refund link | 3/3 calls per serial | `python3 scripts/verify_demo.py` |
+| Live CPSC feed check (local server, direct to CPSC, one run) | 0.85 s | save a label, then select **Check CPSC now** |
+| Explanation, first generation on the keyless public endpoint | 4.1 s (one run); up to 47 s when the provider's one-reply-per-45-seconds limit applies | select **Explain in plain English** on a fresh database |
+| Explanation, stored | about 9 ms | select it again |
+| Automated tests | 30 | `python3 -m unittest discover -s tests -v` |
 
-The live verifier uses the Python standard library. One six-call run measured a **0.52 s median** and a **0.83 s maximum** for replay API round trips. The script prints the timings for your machine. Device notification delivery has its own browser and push-provider latency.
+The tests cover saved-label matching, duplicate suppression, delivery retry, ambiguous prior scope, decryption of the Web Push payload, the LLM grounding guard, stored explanations, rate-limit handling, and the scheduler loop. Device notification delivery has its own browser and push-provider latency, which these numbers do not include.
 
-## Scope and limitations
+## Plain-English explanations (LLM)
 
-- The live watch covers the U.S. Curtis International Frigidaire minifridge recall series. It stores one model and serial per browser. The historical sample labels are illustrative. The CPSC notices and January unit count are real.
-- The first successful scan establishes the baseline. The hourly job wakes the Sprite to check for queued work, and the official feed is fetched on roughly a daily cadence. New formats can require manual review. The official notice is the source of truth for coverage and remedies.
-- Device alerts require browser permission and a Web Push-capable browser. On iOS or iPadOS, open the site from the Home Screen. A signed example can be sent without enrolling a live watch.
+**The rule engine decides; the model only explains.** Coverage is a deterministic range check against the official notice text. The **Explain in plain English** button asks an LLM to restate that verdict for a consumer. The reply is shown only if every model or serial it mentions appears in the official notice or on your label, it contains no links, and it does not contradict the verdict. Otherwise the app shows an error and the rule engine's own wording stands. Explanations are stored in SQLite, so each is generated once and survives Sprite restarts; the two demo explanations are generated at startup.
+
+Any OpenAI-compatible endpoint works, so no paid key is required:
+
+| Provider | Settings |
+|---|---|
+| Pollinations (default, keyless) | nothing to set. The anonymous tier allows about one reply per 45 seconds per IP, which is why results are stored |
+| Local Ollama | `REACALCUL_LLM_URL=http://localhost:11434/v1` and `REACALCUL_LLM_MODEL=<a pulled model>` |
+| Ollama cloud | `REACALCUL_LLM_URL=https://ollama.com/v1`, `REACALCUL_LLM_MODEL=gpt-oss:20b`, `REACALCUL_LLM_KEY=<free account key>` |
+| Off | `REACALCUL_LLM=off` |
+
+## Limitations, stated plainly
+
+- **No real expansion has fired a live alert yet.** The alert you can trigger is a labeled replay of the real January 2026 notice. The delivery path is the live one, and it is covered by tests, but no real future notice has exercised it.
+- **One recall family.** The live watch covers the U.S. Curtis International Frigidaire minifridge series and stores one model and serial per browser. Notices in other formats go to manual review. The historical sample labels are illustrative. The CPSC notices and January unit count are real.
+- **The agent is a rules engine with a language model beside it.** The model writes explanations. It does not reason about coverage, by design. See the thesis table above.
+- **Free-tier model limits.** The default keyless endpoint allows about one reply per 45 seconds per IP and can change or disappear. Stored explanations and the startup warm-up hide this for the demo serials. For other labels the first explanation can take up to a minute, or fail with a message while the verdict stays correct. Reachability of the default endpoint from the Sprite had not been confirmed when this was written; point `REACALCUL_LLM_URL` elsewhere if it is blocked.
+- **Sleeping Sprite.** A Sprite scales to zero when idle. The first request after a sleep took about 7 seconds in one measurement. A GitHub Actions cron wakes it hourly, and its own loop runs while it is awake. The official feed is fetched about once a day, so a notice can be picked up up to roughly a day after CPSC publishes it.
+- **Device alerts** need browser permission and a Web Push-capable browser. On iOS or iPadOS, open the site from the Home Screen. Automated browser tests could not register for push in a headless profile, so confirm the example notification on your own device.
+- The first successful scan establishes the baseline. New notice formats can require manual review.
+
+## Disclosures
+
+Reacalcul is not affiliated with the U.S. Consumer Product Safety Commission, Curtis International, or Frigidaire. The official CPSC notice is the source of truth for coverage and remedies; check it before acting. The plain-English text is produced by a language model, is labeled as such in the app, and can be wrong or unavailable; the verdict shown above it comes from the rule engine. No secrets are committed. The Sprites token and refresh key live in GitHub Actions secrets.
 
 ## Run locally
 

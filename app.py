@@ -22,6 +22,7 @@ DEPENDENCIES = ROOT / "deps"
 if DEPENDENCIES.is_dir():
     sys.path.insert(0, str(DEPENDENCIES))
 
+import llm
 import watch_push
 
 RELEASE_CONFIG = ROOT / "release.json"
@@ -56,6 +57,7 @@ REVISION = RELEASE.get("revision", "local")
 SOURCE_TIMEOUT = 12
 MANUAL_REFRESH_INTERVAL = 900
 SCHEDULED_REFRESH_INTERVAL = 23 * 3600 + 50 * 60
+SELF_SCHEDULE_INTERVAL = 3600
 REFUND_URL = "https://www.recallrtr.com/minifridge"
 WATCH_KEY = RELEASE.get("watch_key", "")
 LIVE_LOCK = threading.Lock()
@@ -212,6 +214,14 @@ def init_db():
                 notice TEXT NOT NULL,
                 detected_at INTEGER NOT NULL,
                 PRIMARY KEY(id, fingerprint)
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS explanations (
+                key TEXT PRIMARY KEY,
+                text TEXT NOT NULL,
+                model TEXT NOT NULL,
+                created_at INTEGER NOT NULL
             )
         """)
         watch_push.initialize(connection)
@@ -437,6 +447,26 @@ class Handler(BaseHTTPRequestHandler):
             notifications = watch_push.status(connection, session)
         self.json_response(notifications, cookie=session)
 
+    def explain(self, session, payload):
+        if payload.get("demo") is True:
+            model, serial = "EFMIS121", payload.get("serial", "A2210")
+            if serial not in ("A2210", "A2401"):
+                self.json_response({"error": "Choose one of the example serials."}, 400)
+                return
+        else:
+            with database() as connection:
+                row = connection.execute("SELECT model, serial FROM checks WHERE session = ?", (session,)).fetchone()
+            if not row:
+                self.json_response({"error": "Save your fridge label first."}, 409)
+                return
+            model, serial = row["model"], row["serial"]
+        try:
+            result = explanation_for(model, serial)
+        except llm.Unavailable:
+            self.json_response({"error": "The plain-English explanation is unavailable right now. The decision above is unchanged."}, 503)
+            return
+        self.json_response({"explanation": result["text"], "model": result["model"], "source": REPLAY[1]["source"]})
+
     def send_bytes(self, status, raw, content_type, cookie=None):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -511,7 +541,7 @@ class Handler(BaseHTTPRequestHandler):
                 status["alerts_accepted"] = watch_push.dispatch(database)
                 self.json_response(status)
             return
-        if self.path not in ("/api/check", "/api/demo", "/api/replay", "/api/live", "/api/push"):
+        if self.path not in ("/api/check", "/api/demo", "/api/replay", "/api/live", "/api/push", "/api/explain"):
             self.json_response({"error": "Page not found."}, 404)
             return
         if self.headers.get_content_type() != "application/json":
@@ -533,6 +563,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.push_action(session, payload)
             except ValueError as error:
                 self.json_response({"error": str(error)}, 400)
+            return
+        if self.path == "/api/explain":
+            self.explain(session, payload)
             return
         if self.path == "/api/demo":
             serial = payload.get("serial", "A2210")
@@ -603,6 +636,54 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response({"error": "The CPSC feed is temporarily unavailable. The historical results are still available."}, 502)
 
 
+def explanation_for(model, serial):
+    """Plain-English explanation of the January notice's verdict, generated once and stored."""
+    notice = REPLAY[1]
+    verdict = matching(notice, model, serial)
+    key = f"{notice['id']}|{model}|{serial}|{verdict['status']}"
+    with database() as connection:
+        row = connection.execute("SELECT text, model FROM explanations WHERE key = ?", (key,)).fetchone()
+    if row:
+        return {"text": row["text"], "model": row["model"]}
+    text = " ".join(archived_records()[notice["id"]]["Description"].split())[:3000]
+    result = llm.explain(notice, text, model, serial, verdict)
+    with database() as connection:
+        connection.execute(
+            "INSERT OR REPLACE INTO explanations(key, text, model, created_at) VALUES (?, ?, ?, ?)",
+            (key, result["text"], result["model"], int(time.time())),
+        )
+        connection.execute(
+            "DELETE FROM explanations WHERE created_at < ? AND key NOT LIKE '%|EFMIS121|A2210|%' AND key NOT LIKE '%|EFMIS121|A2401|%'",
+            (int(time.time()) - 90 * 86400,),
+        )
+    return result
+
+
+def scheduled_tick():
+    """One pass of the Sprite's own watch: scan the feed if due, then deliver queued alerts."""
+    try:
+        refresh_feed(SCHEDULED_REFRESH_INTERVAL)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print("scheduled feed refresh failed:", type(error).__name__, file=sys.stderr, flush=True)
+    try:
+        watch_push.dispatch(database)
+    except Exception as error:
+        print("scheduled alert delivery failed:", type(error).__name__, file=sys.stderr, flush=True)
+
+
+def run_scheduler(stop, interval=SELF_SCHEDULE_INTERVAL):
+    while not stop.wait(interval):
+        scheduled_tick()
+
+
+def warm_explanations():
+    for serial in ("A2210", "A2401"):
+        try:
+            explanation_for("EFMIS121", serial)
+        except (llm.Unavailable, OSError, sqlite3.Error):
+            pass
+
+
 def historical_notification():
     model, serial = "EFMIS121", "A2210"
     notice = REPLAY[1]
@@ -641,5 +722,9 @@ if __name__ == "__main__":
         REPLAY = load_replay()
         init_db()
         if arguments.command == "serve":
+            if llm.ENABLED:
+                threading.Thread(target=warm_explanations, daemon=True).start()
+            if WATCH_KEY and os.environ.get("REACALCUL_SELF_SCHEDULE", "on") != "off":
+                threading.Thread(target=run_scheduler, args=(threading.Event(),), daemon=True).start()
             port = int(os.environ.get("PORT", "8080"))
             ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

@@ -15,6 +15,8 @@
 | 1:04–1:20 | Show **Set up my watch**, then the [Sprite health endpoint](https://reacalcul-b623b.sprites.app/healthz). | “The Fly Sprite keeps the saved label and checks the official feed through a Sprites Custom API connector. The next qualifying update can reach the owner after they close the tab.” |
 | 1:20–1:30 | Return to the result card. | “Check once. If the answer changes, Reacalcul gets it back to you.” |
 
+**Optional guardrail beat (added after the captioned video was recorded, so it is not in the video).** Select **Explain in plain English** on A2210 and on A2401. Say: “The verdict comes from a rule engine. The model only explains, and if it contradicts the official notice or invents a serial, the app discards its text. That is tested.” Then run `python3 -m unittest tests.test_thesis -v` to show the model being rejected.
+
 Test device permission and the notification before recording. Open a fresh browser profile for each take. The replay remains available in a browser with notifications disabled.
 
 ## Submission copy

@@ -21,7 +21,7 @@ DATABASE = "/home/sprite/reacalcul-data/reacalcul.sqlite"
 SERVICE_ROOT = "/home/sprite/reacalcul"
 ENTRYPOINT = f"{SERVICE_ROOT}/app.py"
 SERVICE = f"{SPRITE}/services/web"
-FILES = ("app.py", "index.html", "app.css", "app.js", "sw.js", "manifest.webmanifest", "cpsc-notices.json", "watch_push.py", "requirements.txt")
+FILES = ("app.py", "index.html", "app.css", "app.js", "sw.js", "manifest.webmanifest", "cpsc-notices.json", "watch_push.py", "llm.py", "requirements.txt")
 
 if not TOKEN or not re.fullmatch(r"[0-9a-f]{40}", REVISION):
     raise SystemExit("GitHub deployment needs SPRITES_TOKEN and a valid commit revision.")
